@@ -6617,6 +6617,86 @@ class GatewayRunner:
             pr = self._provider_routing
             reasoning_config = self._load_reasoning_config()
             self._reasoning_config = reasoning_config
+
+            # Discord runtime fix: the full gateway callback/interrupt stack
+            # can stall delivery while the bot remains in a perpetual typing
+            # state, even though the same agent call succeeds outside the
+            # gateway. Use the minimal execution path that matches the proven
+            # working direct-agent invocation.
+            if source.platform == Platform.DISCORD:
+                agent_history = []
+                for msg in history:
+                    role = msg.get("role")
+                    if not role or role in ("session_meta", "system"):
+                        continue
+                    has_tool_calls = "tool_calls" in msg
+                    has_tool_call_id = "tool_call_id" in msg
+                    is_tool_message = role == "tool"
+                    if has_tool_calls or has_tool_call_id or is_tool_message:
+                        clean_msg = {k: v for k, v in msg.items() if k != "timestamp"}
+                        agent_history.append(clean_msg)
+                    else:
+                        content = msg.get("content")
+                        if content:
+                            entry = {"role": role, "content": content}
+                            if role == "assistant":
+                                for _rkey in ("reasoning", "reasoning_details", "codex_reasoning_items"):
+                                    _rval = msg.get(_rkey)
+                                    if _rval:
+                                        entry[_rkey] = _rval
+                            agent_history.append(entry)
+
+                agent = AIAgent(
+                    model=model,
+                    **runtime_kwargs,
+                    max_iterations=max_iterations,
+                    quiet_mode=True,
+                    verbose_logging=False,
+                    enabled_toolsets=enabled_toolsets,
+                    ephemeral_system_prompt=combined_ephemeral or None,
+                    prefill_messages=self._prefill_messages or None,
+                    reasoning_config=reasoning_config,
+                    providers_allowed=pr.get("only"),
+                    providers_ignored=pr.get("ignore"),
+                    providers_order=pr.get("order"),
+                    provider_sort=pr.get("sort"),
+                    provider_require_parameters=pr.get("require_parameters", False),
+                    provider_data_collection=pr.get("data_collection"),
+                    session_id=session_id,
+                    platform=platform_key,
+                    user_id=source.user_id,
+                    session_db=self._session_db,
+                    fallback_model=self._fallback_model,
+                )
+                agent_holder[0] = agent
+                tools_holder[0] = agent.tools if hasattr(agent, "tools") else None
+                result = agent.run_conversation(
+                    message,
+                    conversation_history=agent_history,
+                    task_id=session_id,
+                )
+                result_holder[0] = result
+                _last_prompt_toks = 0
+                _input_toks = 0
+                _output_toks = 0
+                if hasattr(agent, "context_compressor"):
+                    _last_prompt_toks = getattr(agent.context_compressor, "last_prompt_tokens", 0)
+                    _input_toks = getattr(agent, "session_prompt_tokens", 0)
+                    _output_toks = getattr(agent, "session_completion_tokens", 0)
+                return {
+                    "final_response": result.get("final_response") or "",
+                    "last_reasoning": result.get("last_reasoning"),
+                    "messages": result.get("messages", []),
+                    "api_calls": result.get("api_calls", 0),
+                    "tools": tools_holder[0] or [],
+                    "history_offset": len(agent_history),
+                    "last_prompt_tokens": _last_prompt_toks,
+                    "input_tokens": _input_toks,
+                    "output_tokens": _output_toks,
+                    "model": getattr(agent, "model", model),
+                    "session_id": getattr(agent, "session_id", session_id),
+                }
+
             # Set up streaming consumer if enabled
             _stream_consumer = None
             _stream_delta_cb = None

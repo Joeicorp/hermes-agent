@@ -541,13 +541,21 @@ class DiscordAdapter(BasePlatformAdapter):
                 # Resolve any usernames in the allowed list to numeric IDs
                 await adapter_self._resolve_allowed_usernames()
 
-                # Sync slash commands with Discord
-                try:
-                    synced = await adapter_self._client.tree.sync()
-                    logger.info("[%s] Synced %d slash command(s)", adapter_self.name, len(synced))
-                except Exception as e:  # pragma: no cover - defensive logging
-                    logger.warning("[%s] Slash command sync failed: %s", adapter_self.name, e, exc_info=True)
+                # Mark the adapter ready before slash-command sync. Sync can
+                # hang or take longer than the connect timeout, which would
+                # incorrectly abort startup even though the bot is already
+                # connected to Discord.
                 adapter_self._ready_event.set()
+
+                # Sync slash commands with Discord
+                async def _sync_slash_commands():
+                    try:
+                        synced = await adapter_self._client.tree.sync()
+                        logger.info("[%s] Synced %d slash command(s)", adapter_self.name, len(synced))
+                    except Exception as e:  # pragma: no cover - defensive logging
+                        logger.warning("[%s] Slash command sync failed: %s", adapter_self.name, e, exc_info=True)
+
+                asyncio.create_task(_sync_slash_commands())
 
             @self._client.event
             async def on_message(message: DiscordMessage):
